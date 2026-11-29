@@ -15,7 +15,9 @@
  */
 package org.omnirom.omnistyle
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -44,6 +46,10 @@ import androidx.compose.ui.unit.dp
 import com.android.axion.compose.expressive.ExpressiveMorphLoadingIndicator
 import com.android.axion.compose.expressive.rememberExpressiveReducedMotion
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -81,12 +87,49 @@ private sealed interface PreviewDecodeState {
 }
 
 object AsyncPreviewCache {
-    // 24 MiB in-memory decoded preview cache
-    private val memoryCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+    private const val MAX_MEMORY_CACHE_BYTES = 24 * 1024 * 1024
+    private const val MAX_DISK_CACHE_BYTES = 50L * 1024L * 1024L
+
+    // 24 MiB in-memory decoded preview cache, trimmed on memory pressure/backgrounding
+    private val memoryCache = object : LruCache<String, Bitmap>(MAX_MEMORY_CACHE_BYTES) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
     }
 
     private val dimensionsCache = object : LruCache<String, ImageDimensions>(256) {}
+    private val inFlightDownloads = ConcurrentHashMap<String, CompletableDeferred<File?>>()
+    private val trimCallbacksRegistered = AtomicBoolean(false)
+    private val diskTrimLock = Any()
+
+    private fun ensureTrimCallbacksRegistered(context: Context) {
+        if (!trimCallbacksRegistered.compareAndSet(false, true)) return
+        context.applicationContext.registerComponentCallbacks(
+            object : ComponentCallbacks2 {
+                override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+                @Deprecated("Deprecated in ComponentCallbacks")
+                override fun onLowMemory() {
+                    evictMemoryCache()
+                }
+
+                override fun onTrimMemory(level: Int) {
+                    when {
+                        level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> evictMemoryCache()
+                        level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                            synchronized(memoryCache) {
+                                memoryCache.trimToSize(memoryCache.maxSize() / 2)
+                            }
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    fun evictMemoryCache() {
+        synchronized(memoryCache) {
+            memoryCache.evictAll()
+        }
+    }
 
     fun getCached(key: String): ImageBitmap? = synchronized(memoryCache) {
         memoryCache.get(key)?.takeIf { !it.isRecycled }?.asImageBitmap()
@@ -97,6 +140,7 @@ object AsyncPreviewCache {
     }
 
     suspend fun loadDimensions(context: Context, source: PreviewImageSource): ImageDimensions? {
+        ensureTrimCallbacksRegistered(context)
         getCachedDimensions(source.cacheKey)?.let { return it }
 
         return withContext(Dispatchers.IO) {
@@ -127,6 +171,7 @@ object AsyncPreviewCache {
     }
 
     suspend fun load(context: Context, source: PreviewImageSource): ImageBitmap? {
+        ensureTrimCallbacksRegistered(context)
         getCached(source.cacheKey)?.let { return it }
 
         return withContext(Dispatchers.IO) {
@@ -168,7 +213,7 @@ object AsyncPreviewCache {
         resId: Int,
     ): ImageDimensions? {
         if (resId == 0) return null
-        return runCatching {
+        return HeaderRepository.runCatchingCancellable {
             val res = if (packageName == context.packageName) {
                 context.resources
             } else {
@@ -181,7 +226,7 @@ object AsyncPreviewCache {
             if (boundsOpts.outWidth > 0 && boundsOpts.outHeight > 0) {
                 ImageDimensions(boundsOpts.outWidth, boundsOpts.outHeight)
             } else {
-                val drawable = res.getDrawable(resId, null) ?: return@runCatching null
+                val drawable = res.getDrawable(resId, null) ?: return@runCatchingCancellable null
                 val w = drawable.intrinsicWidth
                 val h = drawable.intrinsicHeight
                 if (w > 0 && h > 0) ImageDimensions(w, h) else null
@@ -189,17 +234,75 @@ object AsyncPreviewCache {
         }.getOrNull()
     }
 
-    private fun decodeRemoteDimensions(
+    private suspend fun ensureRemoteCached(context: Context, url: String): File? {
+        val cacheFile = remoteThumbCacheFile(context, url)
+        if (!inFlightDownloads.containsKey(url) && cacheFile.exists() && cacheFile.length() > 0L) {
+            cacheFile.setLastModified(System.currentTimeMillis())
+            return cacheFile
+        }
+
+        val created = CompletableDeferred<File?>()
+        val existing = inFlightDownloads.putIfAbsent(url, created)
+        if (existing != null) {
+            return existing.await()
+        }
+
+        var result: File? = null
+        try {
+            if (cacheFile.exists() && cacheFile.length() > 0L) {
+                cacheFile.setLastModified(System.currentTimeMillis())
+                result = cacheFile
+            } else if (HeaderRepository.downloadFile(url, cacheFile)) {
+                val boundsOpts = BitmapFactory.Options().apply {
+                    inJustDecodeBounds = true
+                }
+                BitmapFactory.decodeFile(cacheFile.absolutePath, boundsOpts)
+                if (boundsOpts.outWidth > 0 && boundsOpts.outHeight > 0) {
+                    cacheFile.setLastModified(System.currentTimeMillis())
+                    trimDiskCacheIfNeeded(cacheFile.parentFile, keepFile = cacheFile)
+                    result = cacheFile
+                } else {
+                    cacheFile.delete()
+                }
+            }
+        } catch (ce: CancellationException) {
+            created.complete(null)
+            inFlightDownloads.remove(url, created)
+            throw ce
+        } catch (_: Throwable) {
+            result = null
+        } finally {
+            created.complete(result)
+            inFlightDownloads.remove(url, created)
+        }
+        return result
+    }
+
+    private fun trimDiskCacheIfNeeded(thumbDir: File?, keepFile: File) {
+        if (thumbDir == null) return
+        synchronized(diskTrimLock) {
+            val files = thumbDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") }
+                ?: return
+            var totalBytes = files.sumOf { it.length() }
+            if (totalBytes <= MAX_DISK_CACHE_BYTES) return
+            val sorted = files.sortedBy { it.lastModified() }
+            for (candidate in sorted) {
+                if (totalBytes <= MAX_DISK_CACHE_BYTES) break
+                if (candidate.absolutePath == keepFile.absolutePath) continue
+                val size = candidate.length()
+                if (candidate.delete()) {
+                    totalBytes -= size
+                }
+            }
+        }
+    }
+
+    private suspend fun decodeRemoteDimensions(
         context: Context,
         url: String,
     ): ImageDimensions? {
-        return runCatching {
-            val cacheFile = remoteThumbCacheFile(context, url)
-            if (!cacheFile.exists() || cacheFile.length() == 0L) {
-                if (!HeaderRepository.downloadFile(url, cacheFile)) {
-                    return@runCatching null
-                }
-            }
+        return HeaderRepository.runCatchingCancellable {
+            val cacheFile = ensureRemoteCached(context, url) ?: return@runCatchingCancellable null
             val boundsOpts = BitmapFactory.Options().apply {
                 inJustDecodeBounds = true
             }
@@ -214,7 +317,7 @@ object AsyncPreviewCache {
 
     private fun remoteThumbCacheFile(context: Context, url: String): File {
         val thumbDir = File(context.cacheDir, "remote_thumbs").apply { mkdirs() }
-        return File(thumbDir, "thumb_${url.hashCode().toUInt()}.img")
+        return File(thumbDir, "thumb_${HeaderRepository.sha256Hex(url)}.img")
     }
 
     private fun decodePackageDrawable(
@@ -225,7 +328,7 @@ object AsyncPreviewCache {
         cacheKey: String,
     ): Bitmap? {
         if (resId == 0) return null
-        return runCatching {
+        return HeaderRepository.runCatchingCancellable {
             val res = if (packageName == context.packageName) {
                 context.resources
             } else {
@@ -251,10 +354,12 @@ object AsyncPreviewCache {
                     )
                     inPreferredConfig = Bitmap.Config.ARGB_8888
                 }
-                BitmapFactory.decodeResource(res, resId, decodeOpts)?.let { return@runCatching it }
+                BitmapFactory.decodeResource(res, resId, decodeOpts)?.let {
+                    return@runCatchingCancellable it
+                }
             }
 
-            val drawable = res.getDrawable(resId, null) ?: return@runCatching null
+            val drawable = res.getDrawable(resId, null) ?: return@runCatchingCancellable null
             val rawW = drawable.intrinsicWidth.coerceAtLeast(256)
             val rawH = drawable.intrinsicHeight.coerceAtLeast(128)
             synchronized(dimensionsCache) {
@@ -271,26 +376,20 @@ object AsyncPreviewCache {
         }.getOrNull()
     }
 
-    private fun decodeRemoteUrl(
+    private suspend fun decodeRemoteUrl(
         context: Context,
         url: String,
         maxDimensionPx: Int,
         cacheKey: String,
     ): Bitmap? {
-        return runCatching {
-            val cacheFile = remoteThumbCacheFile(context, url)
-            if (!cacheFile.exists() || cacheFile.length() == 0L) {
-                if (!HeaderRepository.downloadFile(url, cacheFile)) {
-                    return@runCatching null
-                }
-            }
+        return HeaderRepository.runCatchingCancellable {
+            val cacheFile = ensureRemoteCached(context, url) ?: return@runCatchingCancellable null
             val boundsOpts = BitmapFactory.Options().apply {
                 inJustDecodeBounds = true
             }
             BitmapFactory.decodeFile(cacheFile.absolutePath, boundsOpts)
             if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) {
-                cacheFile.delete()
-                return@runCatching null
+                return@runCatchingCancellable null
             }
             synchronized(dimensionsCache) {
                 dimensionsCache.put(

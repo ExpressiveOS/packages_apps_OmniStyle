@@ -30,16 +30,19 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.text.format.DateFormat
 import android.util.Log
+import android.util.TypedValue
 import androidx.core.content.FileProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -115,6 +118,28 @@ object HeaderRepository {
     private const val SYSTEMUI_PACKAGE = "com.android.systemui"
 
     private const val PREFS_NAME = "omnistyle_prefs"
+
+    internal inline fun <T> runCatchingCancellable(block: () -> T): Result<T> {
+        return try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    internal fun sha256Hex(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(input.toByteArray(StandardCharsets.UTF_8))
+        val hex = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            val v = b.toInt() and 0xFF
+            hex.append(Character.forDigit(v ushr 4, 16))
+            hex.append(Character.forDigit(v and 0x0F, 16))
+        }
+        return hex.toString()
+    }
     private const val KEY_APPLIED_REMOTE_FILE = "applied_remote_header_file"
     private const val KEY_APPLIED_REMOTE_URI = "applied_remote_header_uri"
 
@@ -170,15 +195,6 @@ object HeaderRepository {
                 .mapNotNull { (label, packId) ->
                     loadSingleHeaderPack(context, label, packId)
                 }
-        }
-
-    suspend fun loadThemeHeaderPack(context: Context): DaylightHeaderPack? =
-        withContext(Dispatchers.IO) {
-            loadSingleHeaderPack(
-                context = context,
-                label = context.getString(R.string.browse_theme_header),
-                packId = "org.omnirom.omnistyle/org.omnirom.omnistyle.theme",
-            )
         }
 
     private fun loadSingleHeaderPack(
@@ -284,22 +300,24 @@ object HeaderRepository {
                             if (!image.isNullOrBlank() && day != -1 && month != -1) {
                                 hasCalendar = true
                                 val resId = res.getIdentifier(image, "drawable", packageName)
-                                val datePart = formatMonthDay(month, day)
-                                val schedule = if (hour >= 0) {
-                                    "$datePart · ${formatHour(hour)}"
-                                } else {
-                                    datePart
-                                }
-                                items.add(
-                                    DaylightHeaderItem(
-                                        packageName = packageName,
-                                        imageName = image,
-                                        displayName = name?.takeIf { it.isNotBlank() }
-                                            ?: prettifyAssetName(image),
-                                        resId = resId,
-                                        scheduleTag = schedule,
+                                if (resId != 0) {
+                                    val datePart = formatMonthDay(month, day)
+                                    val schedule = if (hour >= 0) {
+                                        "$datePart · ${formatHour(hour)}"
+                                    } else {
+                                        datePart
+                                    }
+                                    items.add(
+                                        DaylightHeaderItem(
+                                            packageName = packageName,
+                                            imageName = image,
+                                            displayName = name?.takeIf { it.isNotBlank() }
+                                                ?: prettifyAssetName(image),
+                                            resId = resId,
+                                            scheduleTag = schedule,
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
 
@@ -310,16 +328,18 @@ object HeaderRepository {
                             if (!image.isNullOrBlank() && hour != -1) {
                                 hasHour = true
                                 val resId = res.getIdentifier(image, "drawable", packageName)
-                                items.add(
-                                    DaylightHeaderItem(
-                                        packageName = packageName,
-                                        imageName = image,
-                                        displayName = name?.takeIf { it.isNotBlank() }
-                                            ?: prettifyAssetName(image),
-                                        resId = resId,
-                                        scheduleTag = formatHour(hour),
+                                if (resId != 0) {
+                                    items.add(
+                                        DaylightHeaderItem(
+                                            packageName = packageName,
+                                            imageName = image,
+                                            displayName = name?.takeIf { it.isNotBlank() }
+                                                ?: prettifyAssetName(image),
+                                            resId = resId,
+                                            scheduleTag = formatHour(hour),
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
 
@@ -330,16 +350,18 @@ object HeaderRepository {
                             val name = parser!!.getAttributeValue(null, "name")
                             if (!image.isNullOrBlank()) {
                                 val resId = res.getIdentifier(image, "drawable", packageName)
-                                items.add(
-                                    DaylightHeaderItem(
-                                        packageName = packageName,
-                                        imageName = image,
-                                        displayName = name?.takeIf { it.isNotBlank() }
-                                            ?: prettifyAssetName(image),
-                                        resId = resId,
-                                        scheduleTag = null,
+                                if (resId != 0) {
+                                    items.add(
+                                        DaylightHeaderItem(
+                                            packageName = packageName,
+                                            imageName = image,
+                                            displayName = name?.takeIf { it.isNotBlank() }
+                                                ?: prettifyAssetName(image),
+                                            resId = resId,
+                                            scheduleTag = null,
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
 
@@ -385,7 +407,7 @@ object HeaderRepository {
 
     suspend fun fetchRemoteHeaders(): Result<List<RemoteMediaItem>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runCatchingCancellable {
                 val payload = fetchString(HEADERS_LIST_URI)
                     ?: error("Failed to fetch remote headers")
                 val json = JSONArray(payload)
@@ -422,7 +444,7 @@ object HeaderRepository {
             val packageName = context.packageName
             val res = context.resources
             val list = mutableListOf<LocalWallpaperItem>()
-            runCatching {
+            runCatchingCancellable {
                 res.assets.open("wallpapers.xml").use { input ->
                     val parser = XmlPullParserFactory.newInstance().newPullParser().apply {
                         setInput(input, StandardCharsets.UTF_8.name())
@@ -465,7 +487,7 @@ object HeaderRepository {
 
     suspend fun fetchRemoteWallpapers(filterTag: String? = null): Result<List<RemoteMediaItem>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runCatchingCancellable {
                 val payload = fetchString(WALLPAPER_LIST_URI)
                     ?: error("Failed to fetch remote wallpapers")
                 val json = JSONArray(payload)
@@ -516,29 +538,12 @@ object HeaderRepository {
         val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
             .takeIf { it == "png" || it == "jpg" || it == "jpeg" || it == "webp" }
             ?: "img"
-        val target = File(headersDir, "header_${url.hashCode().toUInt()}.$ext")
-        val temp = File(headersDir, "header_tmp_${System.nanoTime()}.$ext")
-
-        if (!downloadFile(url, temp)) {
-            runCatching { temp.delete() }
+        val finalFile = File(
+            headersDir,
+            "header_${sha256Hex(url).take(16)}_${System.currentTimeMillis()}.$ext",
+        )
+        if (!downloadFile(url, finalFile)) {
             return@withContext null
-        }
-
-        if (target.exists()) {
-            target.delete()
-        }
-        val moved = temp.renameTo(target)
-        val finalFile = if (moved) {
-            target
-        } else {
-            runCatching {
-                temp.copyTo(target, overwrite = true)
-                temp.delete()
-                target
-            }.getOrNull() ?: run {
-                runCatching { temp.delete() }
-                return@withContext null
-            }
         }
 
         // Prune older downloaded headers so internal storage does not grow unboundedly.
@@ -548,15 +553,17 @@ object HeaderRepository {
             }
         }
 
-        runCatching {
+        runCatchingCancellable {
             val authority = "${context.packageName}$FILE_PROVIDER_SUFFIX"
             val contentUri = FileProvider.getUriForFile(context, authority, finalFile)
-            runCatching {
+            try {
                 context.grantUriPermission(
                     SYSTEMUI_PACKAGE,
                     contentUri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION,
                 )
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed granting read URI permission to $SYSTEMUI_PACKAGE", e)
             }
             contentUri
         }.onFailure { e ->
@@ -570,7 +577,7 @@ object HeaderRepository {
         prefix: String = "omnistyle_",
     ): File? = withContext(Dispatchers.IO) {
         val dir = context.externalCacheDir ?: context.cacheDir
-        val target = File(dir, "${prefix}${url.hashCode().toUInt()}.img")
+        val target = File(dir, "${prefix}${sha256Hex(url).take(24)}_${System.nanoTime()}.img")
         if (downloadFile(url, target)) target else null
     }
 
@@ -581,18 +588,44 @@ object HeaderRepository {
         imageName: String,
     ): Uri? = withContext(Dispatchers.IO) {
         if (resId == 0) return@withContext null
+        val res = runCatchingCancellable {
+            if (packageName == context.packageName) {
+                context.resources
+            } else {
+                context.packageManager.getResourcesForApplication(packageName)
+            }
+        }.getOrNull() ?: return@withContext null
+
+        val assetPath = runCatchingCancellable {
+            val tv = TypedValue()
+            res.getValue(resId, tv, true)
+            tv.string?.toString().orEmpty().lowercase(Locale.ROOT)
+        }.getOrDefault("")
+        val rasterExt = when {
+            assetPath.endsWith(".jpg") || assetPath.endsWith(".jpeg") -> ".jpg"
+            assetPath.endsWith(".webp") -> ".webp"
+            assetPath.endsWith(".png") -> ".png"
+            else -> null
+        }
+        val isRasterAsset = rasterExt != null
+
         val resolver = context.contentResolver
-        val fileName = if (imageName.endsWith(".png", ignoreCase = true) ||
-            imageName.endsWith(".jpg", ignoreCase = true) ||
-            imageName.endsWith(".jpeg", ignoreCase = true)
-        ) {
-            imageName
-        } else {
-            "$imageName.png"
+        val baseName = imageName.substringBeforeLast('.')
+        val fileName = when {
+            rasterExt != null -> "$baseName$rasterExt"
+            imageName.endsWith(".png", ignoreCase = true) ||
+                imageName.endsWith(".jpg", ignoreCase = true) ||
+                imageName.endsWith(".jpeg", ignoreCase = true) ||
+                imageName.endsWith(".webp", ignoreCase = true) -> imageName
+            else -> "$imageName.png"
         }
         val isJpeg = fileName.endsWith(".jpg", ignoreCase = true) ||
             fileName.endsWith(".jpeg", ignoreCase = true)
-        val mime = if (isJpeg) "image/jpeg" else "image/png"
+        val mime = when {
+            isJpeg -> "image/jpeg"
+            fileName.endsWith(".webp", ignoreCase = true) -> "image/webp"
+            else -> "image/png"
+        }
         val compressFormat = if (isJpeg) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG
 
         val values = ContentValues().apply {
@@ -604,31 +637,36 @@ object HeaderRepository {
         val outUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: return@withContext null
 
-        val ok = runCatching {
-            val res = if (packageName == context.packageName) {
-                context.resources
+        val ok = runCatchingCancellable {
+
+            if (isRasterAsset) {
+                res.openRawResource(resId).use { input ->
+                    resolver.openOutputStream(outUri, "w")?.use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                        output.flush()
+                    } ?: error("Null output stream")
+                }
             } else {
-                context.packageManager.getResourcesForApplication(packageName)
-            }
-            val decoded = BitmapFactory.decodeResource(res, resId) ?: run {
-                val drawable = res.getDrawable(resId, null) ?: error("Drawable not found")
-                val w = drawable.intrinsicWidth.coerceAtLeast(1080)
-                val h = drawable.intrinsicHeight.coerceAtLeast(1920)
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(bmp)
-                drawable.setBounds(0, 0, w, h)
-                drawable.draw(canvas)
-                bmp
-            }
-            try {
-                resolver.openOutputStream(outUri, "w")?.use { output ->
-                    if (!decoded.compress(compressFormat, 95, output)) {
-                        error("Bitmap compress failed")
-                    }
-                    output.flush()
-                } ?: error("Null output stream")
-            } finally {
-                decoded.recycle()
+                val decoded = BitmapFactory.decodeResource(res, resId) ?: run {
+                    val drawable = res.getDrawable(resId, null) ?: error("Drawable not found")
+                    val w = drawable.intrinsicWidth.coerceAtLeast(1080)
+                    val h = drawable.intrinsicHeight.coerceAtLeast(1920)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(bmp)
+                    drawable.setBounds(0, 0, w, h)
+                    drawable.draw(canvas)
+                    bmp
+                }
+                try {
+                    resolver.openOutputStream(outUri, "w")?.use { output ->
+                        if (!decoded.compress(compressFormat, 95, output)) {
+                            error("Bitmap compress failed")
+                        }
+                        output.flush()
+                    } ?: error("Null output stream")
+                } finally {
+                    decoded.recycle()
+                }
             }
             val done = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -664,7 +702,7 @@ object HeaderRepository {
         val outUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: return@withContext null
 
-        val ok = runCatching {
+        val ok = runCatchingCancellable {
             val conn = openConnection(url) ?: error("Connection failed")
             try {
                 conn.inputStream.use { input ->
@@ -727,21 +765,33 @@ object HeaderRepository {
     }
 
     internal fun downloadFile(urlStr: String, target: File): Boolean {
-        if (target.exists()) {
-            target.delete()
+        val parent = target.parentFile
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs()
         }
+        val temp = File(parent, ".${target.name}.${System.nanoTime()}.tmp")
         val conn = openConnection(urlStr) ?: return false
         return try {
             conn.inputStream.use { input ->
-                FileOutputStream(target, false).use { output ->
+                FileOutputStream(temp, false).use { output ->
                     input.copyTo(output, bufferSize = 64 * 1024)
                     output.flush()
                 }
             }
-            target.exists() && target.length() > 0L
+            if (!temp.exists() || temp.length() == 0L) {
+                runCatching { temp.delete() }
+                return false
+            }
+            if (temp.renameTo(target)) {
+                true
+            } else {
+                temp.copyTo(target, overwrite = true)
+                runCatching { temp.delete() }
+                target.exists() && target.length() > 0L
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Failed downloading $urlStr", e)
-            runCatching { target.delete() }
+            runCatching { temp.delete() }
             false
         } finally {
             conn.disconnect()

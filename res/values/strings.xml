@@ -23,7 +23,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
     <string name="custom_header_pack_notice">Dynamic header pack applied</string>
     <string name="header_saved_pictures_notice">Saved to Pictures</string>
     <string name="browse_walls">Wallpapers</string>
-    <string name="omni_walls">WaterSlides</string>
+    <string name="omni_walls">Wallpapers</string>
     <string name="wallpaper_type_dialog_title">Set wallpaper</string>
     <string name="wallpaper_type_both">Home screen and lock screen</string>
     <string name="wallpaper_type_system">Home screen</string>
