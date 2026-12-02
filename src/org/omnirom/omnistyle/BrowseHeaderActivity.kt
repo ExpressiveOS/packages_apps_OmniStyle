@@ -38,7 +38,6 @@ open class BrowseHeaderActivity : ComponentActivity() {
                         if (pickerMode) R.string.pick_header else R.string.browse_header
                     ),
                     pickerMode = pickerMode,
-                    singleThemePackOnly = false,
                     onBackClick = { finish() },
                 )
             }

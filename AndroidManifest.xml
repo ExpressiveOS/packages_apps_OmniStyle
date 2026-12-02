@@ -69,15 +69,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
             </intent-filter>
         </activity>
         <activity
-            android:name=".BrowseThemeHeaderActivity"
-            android:label="@string/browse_theme_header"
-            android:exported="true" >
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.DEFAULT" />
-            </intent-filter>
-        </activity>
-        <activity
             android:name=".BrowseWallsActivity"
             android:label="@string/browse_walls"
             android:configChanges="orientation|screenSize"

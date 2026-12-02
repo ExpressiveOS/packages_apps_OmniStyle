@@ -22,7 +22,6 @@
 package org.omnirom.omnistyle
 
 import android.app.WallpaperManager
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -66,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -90,18 +90,11 @@ import com.android.axion.compose.expressive.ExpressiveSnackbarHost
 import com.android.axion.compose.expressive.ExpressiveToolbarIconButton
 import com.android.axion.compose.expressive.rememberExpressiveHaptics
 import com.android.axion.compose.scaffold.AxionScaffold
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 private enum class WallLocationTab {
     LOCAL,
     REMOTE,
-}
-
-private sealed interface WallpaperSelectionTarget {
-    data class Local(val item: LocalWallpaperItem) : WallpaperSelectionTarget
-    data class Remote(val item: RemoteMediaItem) : WallpaperSelectionTarget
 }
 
 @Composable
@@ -132,8 +125,8 @@ fun OmniStyleWallsScreen(
     var remoteItems by remember { mutableStateOf<List<RemoteMediaItem>>(emptyList()) }
 
     var pendingTarget by remember { mutableStateOf<WallpaperSelectionTarget?>(null) }
-    var applyingKey by remember { mutableStateOf<String?>(null) }
-    var savingKey by remember { mutableStateOf<String?>(null) }
+    val applyingKey by OmniStyleOperations.applyingWallKey.collectAsState()
+    val savingKey by OmniStyleOperations.savingWallKey.collectAsState()
 
     val activeFilter = remoteOnlyFilterTag ?: initialFilterTag
 
@@ -181,95 +174,41 @@ fun OmniStyleWallsScreen(
         }
     }
 
-    fun applyWallpaperFlags(target: WallpaperSelectionTarget, flags: Int) {
-        if (applyingKey != null) return
-        scope.launch {
-            val key = when (target) {
-                is WallpaperSelectionTarget.Local -> target.item.imageName
-                is WallpaperSelectionTarget.Remote -> target.item.fileName
-            }
-            applyingKey = key
-            val success = withContext(Dispatchers.IO) {
-                runCatching {
-                    val wpm = WallpaperManager.getInstance(context.applicationContext)
-                    when (target) {
-                        is WallpaperSelectionTarget.Local -> {
-                            val bmp = BitmapFactory.decodeResource(
-                                context.resources,
-                                target.item.resId,
-                            ) ?: error("Failed to decode wallpaper resource")
-                            try {
-                                wpm.setBitmap(bmp, null, true, flags)
-                            } finally {
-                                bmp.recycle()
-                            }
-                        }
-
-                        is WallpaperSelectionTarget.Remote -> {
-                            val cached = HeaderRepository.downloadToCacheFile(
-                                context = context,
-                                url = target.item.fullUrl,
-                                prefix = "wall_",
-                            ) ?: error("Failed downloading remote wallpaper")
-                            val bmp = BitmapFactory.decodeFile(cached.absolutePath)
-                                ?: error("Failed decoding remote wallpaper")
-                            try {
-                                wpm.setBitmap(bmp, null, true, flags)
-                            } finally {
-                                bmp.recycle()
-                                cached.delete()
-                            }
-                        }
-                    }
-                    true
-                }.getOrDefault(false)
-            }
-            applyingKey = null
-            if (success) {
-                haptics.performConfirm()
-                showMessage(R.string.wallpaper_applied_notice)
-                onWallpaperApplied()
-            } else {
-                haptics.performBoundaryBump()
-                showMessage(R.string.download_wallpaper_failed_notice, SnackbarDuration.Long)
+    LaunchedEffect(Unit) {
+        OmniStyleOperations.events.collect { event ->
+            when (event) {
+                OmniStyleOpEvent.WallpaperApplied -> {
+                    haptics.performConfirm()
+                    showMessage(R.string.wallpaper_applied_notice)
+                    onWallpaperApplied()
+                }
+                OmniStyleOpEvent.WallpaperApplyFailed -> {
+                    haptics.performBoundaryBump()
+                    showMessage(R.string.download_wallpaper_failed_notice, SnackbarDuration.Long)
+                }
+                OmniStyleOpEvent.WallpaperSaved -> {
+                    haptics.performConfirm()
+                    showMessage(R.string.header_saved_pictures_notice)
+                }
+                OmniStyleOpEvent.WallpaperSaveFailed -> {
+                    haptics.performBoundaryBump()
+                    showMessage(R.string.wallpaper_save_failed_notice, SnackbarDuration.Long)
+                }
+                else -> Unit
             }
         }
     }
 
+    fun applyWallpaperFlags(target: WallpaperSelectionTarget, flags: Int) {
+        OmniStyleOperations.applyWallpaper(context, target, flags)
+    }
+
     fun saveWallpaperToGallery(target: WallpaperSelectionTarget) {
         if (savingKey != null) return
-        scope.launch {
-            val key = when (target) {
-                is WallpaperSelectionTarget.Local -> target.item.imageName
-                is WallpaperSelectionTarget.Remote -> target.item.fileName
-            }
-            savingKey = key
-            if (target is WallpaperSelectionTarget.Remote) {
-                showMessage(R.string.download_wallpaper_notice)
-            }
-            val saved = when (target) {
-                is WallpaperSelectionTarget.Local -> HeaderRepository.savePackageDrawableToPictures(
-                    context = context,
-                    packageName = target.item.packageName,
-                    resId = target.item.resId,
-                    imageName = target.item.imageName,
-                )
-
-                is WallpaperSelectionTarget.Remote -> HeaderRepository.downloadToPictures(
-                    context = context,
-                    url = target.item.fullUrl,
-                    fileName = target.item.fileName,
-                )
-            }
-            savingKey = null
-            if (saved != null) {
-                haptics.performConfirm()
-                showMessage(R.string.header_saved_pictures_notice)
-            } else {
-                haptics.performBoundaryBump()
-                showMessage(R.string.wallpaper_save_failed_notice, SnackbarDuration.Long)
-            }
+        if (target is WallpaperSelectionTarget.Remote) {
+            showMessage(R.string.download_wallpaper_notice)
         }
+        OmniStyleOperations.saveWallpaper(context, target)
     }
 
     val sortedLocal = remember(localItems, sortByCreator) {

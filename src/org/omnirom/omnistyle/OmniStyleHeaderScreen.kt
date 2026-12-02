@@ -26,6 +26,7 @@ import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -46,6 +47,7 @@ import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -81,6 +83,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -94,6 +97,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -174,7 +178,6 @@ private sealed interface PreviewModalTarget {
 fun OmniStyleHeaderScreen(
     title: String,
     pickerMode: Boolean,
-    singleThemePackOnly: Boolean = false,
     onBackClick: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -188,6 +191,7 @@ fun OmniStyleHeaderScreen(
     var packsLoading by remember { mutableStateOf(true) }
     var packs by remember { mutableStateOf<List<DaylightHeaderPack>>(emptyList()) }
     var selectedPackIndex by rememberSaveable { mutableIntStateOf(0) }
+    var hasInitializedPackSelection by rememberSaveable { mutableStateOf(false) }
 
     var remoteLoading by remember { mutableStateOf(false) }
     var remoteError by remember { mutableStateOf(false) }
@@ -202,7 +206,7 @@ fun OmniStyleHeaderScreen(
             }
         )
     }
-    var busyDownloadFileName by remember { mutableStateOf<String?>(null) }
+    val busyDownloadFileName by OmniStyleOperations.busyHeaderFileName.collectAsState()
 
     var previewModalTarget by remember { mutableStateOf<PreviewModalTarget?>(null) }
 
@@ -218,17 +222,43 @@ fun OmniStyleHeaderScreen(
         }
     }
 
-    LaunchedEffect(singleThemePackOnly) {
-        packsLoading = true
-        packs = if (singleThemePackOnly) {
-            listOfNotNull(HeaderRepository.loadThemeHeaderPack(context))
-        } else {
-            HeaderRepository.loadAvailableHeaderPacks(context)
+    LaunchedEffect(Unit) {
+        OmniStyleOperations.events.collect { event ->
+            when (event) {
+                is OmniStyleOpEvent.RemoteHeaderApplied -> {
+                    appliedRemoteFileName = event.fileName
+                    haptics.performConfirm()
+                    showMessage(R.string.custom_header_image_notice)
+                }
+                OmniStyleOpEvent.RemoteHeaderApplyFailed -> {
+                    haptics.performBoundaryBump()
+                    showMessage(R.string.download_header_failed_notice, SnackbarDuration.Long)
+                }
+                OmniStyleOpEvent.RemoteHeaderSaved -> {
+                    haptics.performConfirm()
+                    showMessage(R.string.header_saved_pictures_notice)
+                }
+                OmniStyleOpEvent.RemoteHeaderSaveFailed -> {
+                    haptics.performBoundaryBump()
+                    showMessage(R.string.download_header_failed_notice, SnackbarDuration.Long)
+                }
+                else -> Unit
+            }
         }
+    }
+
+    LaunchedEffect(Unit) {
+        packsLoading = true
+        packs = HeaderRepository.loadAvailableHeaderPacks(context)
         if (packs.isNotEmpty()) {
-            val activeIdx = packs.indexOfFirst { it.packId == activeSelection.daylightPack }
-            if (activeIdx >= 0) {
-                selectedPackIndex = activeIdx
+            if (!hasInitializedPackSelection) {
+                val activeIdx = packs.indexOfFirst { it.packId == activeSelection.daylightPack }
+                if (activeIdx >= 0) {
+                    selectedPackIndex = activeIdx
+                }
+                hasInitializedPackSelection = true
+            } else {
+                selectedPackIndex = selectedPackIndex.coerceIn(0, packs.lastIndex)
             }
         }
         packsLoading = false
@@ -263,85 +293,56 @@ fun OmniStyleHeaderScreen(
     }
 
     fun applyStaticHeader(item: DaylightHeaderItem) {
-        Settings.System.putString(
-            context.contentResolver,
-            Settings.System.STATUS_BAR_CUSTOM_HEADER_IMAGE,
-            item.staticSettingValue,
-        )
-        Settings.System.putString(
-            context.contentResolver,
-            Settings.System.STATUS_BAR_CUSTOM_HEADER_PROVIDER,
-            "static",
-        )
-        haptics.performConfirm()
-        showMessage(R.string.custom_header_image_notice)
+        try {
+            Settings.System.putString(
+                context.contentResolver,
+                Settings.System.STATUS_BAR_CUSTOM_HEADER_IMAGE,
+                item.staticSettingValue,
+            )
+            Settings.System.putString(
+                context.contentResolver,
+                Settings.System.STATUS_BAR_CUSTOM_HEADER_PROVIDER,
+                "static",
+            )
+            haptics.performConfirm()
+            showMessage(R.string.custom_header_image_notice)
+        } catch (e: SecurityException) {
+            Log.w("OmniStyleHeader", "Failed writing static header setting", e)
+            haptics.performBoundaryBump()
+            showMessage(R.string.download_header_failed_notice, SnackbarDuration.Long)
+        }
     }
 
     fun applyDynamicPack(pack: DaylightHeaderPack) {
-        Settings.System.putString(
-            context.contentResolver,
-            Settings.System.STATUS_BAR_DAYLIGHT_HEADER_PACK,
-            pack.packId,
-        )
-        Settings.System.putString(
-            context.contentResolver,
-            Settings.System.STATUS_BAR_CUSTOM_HEADER_PROVIDER,
-            "daylight",
-        )
-        haptics.performConfirm()
-        showMessage(R.string.custom_header_pack_notice)
+        try {
+            Settings.System.putString(
+                context.contentResolver,
+                Settings.System.STATUS_BAR_DAYLIGHT_HEADER_PACK,
+                pack.packId,
+            )
+            Settings.System.putString(
+                context.contentResolver,
+                Settings.System.STATUS_BAR_CUSTOM_HEADER_PROVIDER,
+                "daylight",
+            )
+            haptics.performConfirm()
+            showMessage(R.string.custom_header_pack_notice)
+        } catch (e: SecurityException) {
+            Log.w("OmniStyleHeader", "Failed writing dynamic header pack setting", e)
+            haptics.performBoundaryBump()
+            showMessage(R.string.download_header_failed_notice, SnackbarDuration.Long)
+        }
     }
 
     fun applyRemoteHeader(item: RemoteMediaItem) {
         if (busyDownloadFileName != null) return
-        scope.launch {
-            busyDownloadFileName = item.fileName
-            showMessage(R.string.download_header_notice)
-            val contentUri = HeaderRepository.downloadToDurableHeaderUri(
-                context = context,
-                url = item.fullUrl,
-                fileName = item.fileName,
-            )
-            busyDownloadFileName = null
-            if (contentUri != null) {
-                val uriString = contentUri.toString()
-                HeaderRepository.saveAppliedRemoteHeader(context, item.fileName, uriString)
-                Settings.System.putString(
-                    context.contentResolver,
-                    Settings.System.STATUS_BAR_CUSTOM_HEADER_PROVIDER,
-                    "file",
-                )
-                Settings.System.putString(
-                    context.contentResolver,
-                    Settings.System.STATUS_BAR_FILE_HEADER_IMAGE,
-                    uriString,
-                )
-                appliedRemoteFileName = item.fileName
-                haptics.performConfirm()
-                showMessage(R.string.custom_header_image_notice)
-            } else {
-                haptics.performBoundaryBump()
-                showMessage(R.string.download_header_failed_notice, SnackbarDuration.Long)
-            }
-        }
+        showMessage(R.string.download_header_notice)
+        OmniStyleOperations.applyRemoteHeader(context, item)
     }
 
     fun saveRemoteHeaderToPictures(item: RemoteMediaItem) {
-        scope.launch {
-            showMessage(R.string.download_header_notice)
-            val savedUri = HeaderRepository.downloadToPictures(
-                context = context,
-                url = item.fullUrl,
-                fileName = item.fileName,
-            )
-            if (savedUri != null) {
-                haptics.performConfirm()
-                showMessage(R.string.header_saved_pictures_notice)
-            } else {
-                haptics.performBoundaryBump()
-                showMessage(R.string.download_header_failed_notice, SnackbarDuration.Long)
-            }
-        }
+        showMessage(R.string.download_header_notice)
+        OmniStyleOperations.saveRemoteHeader(context, item)
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -379,30 +380,28 @@ fun OmniStyleHeaderScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    if (!singleThemePackOnly) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            ExpressiveSegmentedButtonRow(
-                                options = listOf(
-                                    ExpressiveSegmentOption(
-                                        value = HeaderSourceTab.LOCAL,
-                                        label = stringResource(R.string.header_location_local),
-                                        icon = Icons.Rounded.Collections,
-                                    ),
-                                    ExpressiveSegmentOption(
-                                        value = HeaderSourceTab.REMOTE,
-                                        label = stringResource(R.string.header_location_online),
-                                        icon = Icons.Rounded.CloudQueue,
-                                    ),
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        ExpressiveSegmentedButtonRow(
+                            options = listOf(
+                                ExpressiveSegmentOption(
+                                    value = HeaderSourceTab.LOCAL,
+                                    label = stringResource(R.string.header_location_local),
+                                    icon = Icons.Rounded.Collections,
                                 ),
-                                selectedValue = sourceTab,
-                                onValueSelected = { next ->
-                                    sourceTab = next
-                                    if (next == HeaderSourceTab.REMOTE && remoteItems.isEmpty()) {
-                                        triggerRemoteLoad()
-                                    }
-                                },
-                            )
-                        }
+                                ExpressiveSegmentOption(
+                                    value = HeaderSourceTab.REMOTE,
+                                    label = stringResource(R.string.header_location_online),
+                                    icon = Icons.Rounded.CloudQueue,
+                                ),
+                            ),
+                            selectedValue = sourceTab,
+                            onValueSelected = { next ->
+                                sourceTab = next
+                                if (next == HeaderSourceTab.REMOTE && remoteItems.isEmpty()) {
+                                    triggerRemoteLoad()
+                                }
+                            },
+                        )
                     }
 
                     if (sourceTab == HeaderSourceTab.LOCAL) {
@@ -752,12 +751,12 @@ private fun HeaderPackSummaryCard(
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
+            val stackHeaderMeta = LocalDensity.current.fontScale >= 1.5f
+            if (stackHeaderMeta) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(
                         text = pack.label,
                         style = MaterialTheme.typography.titleLargeEmphasized,
@@ -775,10 +774,39 @@ private fun HeaderPackSummaryCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    if (isPackActive) {
+                        SelectedPillBadge(label = stringResource(R.string.header_pack_active_badge))
+                    }
                 }
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = pack.label,
+                            style = MaterialTheme.typography.titleLargeEmphasized,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        val creator = pack.creator?.takeIf { it.isNotBlank() }
+                        if (creator != null) {
+                            val creatorLabel = stringResource(R.string.header_creator_label)
+                                .trim()
+                                .trimEnd(':', '\uFF1A')
+                                .trim()
+                            Text(
+                                text = stringResource(R.string.header_creator_format, creatorLabel, creator),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
 
-                if (isPackActive) {
-                    SelectedPillBadge(label = stringResource(R.string.header_pack_active_badge))
+                    if (isPackActive) {
+                        SelectedPillBadge(label = stringResource(R.string.header_pack_active_badge))
+                    }
                 }
             }
 
@@ -861,9 +889,11 @@ private fun HeaderPreviewBentoCard(
             ),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
+            val scrimColor = MaterialTheme.colorScheme.scrim
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 116.dp)
                     .aspectRatio(16f / 5.2f)
                     .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)),
             ) {
@@ -878,39 +908,48 @@ private fun HeaderPreviewBentoCard(
                         .background(
                             Brush.verticalGradient(
                                 colors = listOf(
-                                    Color.Black.copy(alpha = 0.28f),
+                                    scrimColor.copy(alpha = 0.28f),
                                     Color.Transparent,
-                                    Color.Black.copy(alpha = 0.16f),
+                                    scrimColor.copy(alpha = 0.16f),
                                 )
                             )
                         )
                 )
 
-                if (!subtitle.isNullOrBlank()) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
+                if (!subtitle.isNullOrBlank() || isSelected) {
+                    Row(
                         modifier = Modifier
                             .align(Alignment.TopStart)
+                            .fillMaxWidth()
                             .padding(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.labelMediumEmphasized.withTabularNums(),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
-                    }
-                }
+                        if (!subtitle.isNullOrBlank()) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
+                                modifier = Modifier.weight(1f, fill = false),
+                            ) {
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.labelMediumEmphasized.withTabularNums(),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
 
-                if (isSelected) {
-                    SelectedPillBadge(
-                        label = stringResource(R.string.header_selected_badge),
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(12.dp),
-                    )
+                        Spacer(modifier = Modifier.weight(0.001f))
+
+                        if (isSelected) {
+                            SelectedPillBadge(
+                                label = stringResource(R.string.header_selected_badge),
+                            )
+                        }
+                    }
                 }
 
                 if (isBusy) {
@@ -969,6 +1008,8 @@ internal fun SelectedPillBadge(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMediumEmphasized,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
